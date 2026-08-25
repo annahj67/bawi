@@ -1,0 +1,586 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Heart of Words</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #000;
+    overflow: hidden;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    cursor: pointer;
+    max-width: 100vw;
+    max-height: 100vh;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="800" height="800"></canvas>
+<script>
+(function () {
+  "use strict";
+
+  // ----------------------------- CONFIG ---------------------------------
+  const WIDTH = 800, HEIGHT = 800;
+  const SCALE = 20;
+  const Y_OFFSET = 40;
+  const BG_COLOR = "rgb(8,4,6)";
+
+  const WORDS = ["I LOVE YOU", "BABY", "FOREVER", "MY TANGI", "ALWAYS"];
+  const COLORS = [
+    [255, 80, 100],
+    [255, 140, 160],
+    [255, 200, 120],
+    [255, 60, 90],
+    [255, 170, 190],
+  ];
+
+  const N_OUTLINE = 260;
+  const N_FILL = 550;
+  const MIN_GAP = 18;
+  const FADE_IN_FRAMES = 90;
+  const FPS = 60;
+
+  const FONT_SIZE_MIN = 12, FONT_SIZE_MAX = 20;
+
+  const INTRO_LINES = ["Paano bumawi ang isang IT student?"];
+  const INTRO_SUBTEXT = "dotdotin mooooo...";
+  const INTRO_FADE_FRAMES = 60;
+  const INTRO_HOLD_MIN_FRAMES = 90;
+
+  // ------------------------- FOREST CONFIG --------------------------------
+  const FOREST_ENABLED = true;
+  const TREE_LINE_Y = HEIGHT - 90;
+  const TREE_COLORS = ["rgb(10,20,14)", "rgb(14,28,18)", "rgb(19,36,23)"];
+
+  const STAR_COUNT = 90;
+  const STAR_AREA_HEIGHT = HEIGHT - 140;
+
+  const FIREFLY_COUNT = 40;
+  const FIREFLY_COLOR = [200, 255, 150];
+
+  const PETAL_COUNT = 26;
+  const PETAL_COLORS = [
+    [255, 120, 140],
+    [255, 170, 190],
+    [255, 200, 170],
+    [255, 90, 110],
+  ];
+
+  // ------------------------ FIREWORKS CONFIG -------------------------------
+  const FIREWORKS_ENABLED = true;
+  const FIREWORK_WORDS = ["YOU", "MY", "US", "LOVE", "FOREVER"];
+  const FIREWORK_GRAVITY = 0.045;
+  const FIREWORK_MIN_GAP_FRAMES = 55;
+  const FIREWORK_MAX_GAP_FRAMES = 140;
+  const FIREWORKS_START_FRAME = FADE_IN_FRAMES + 60;
+
+  // -------------------------- helpers --------------------------------
+  function randInt(a, b) { return Math.floor(Math.random() * (b - a + 1)) + a; }
+  function randUniform(a, b) { return Math.random() * (b - a) + a; }
+  function choice(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+
+  // seeded RNG (for the fixed-seed forest layout)
+  function mulberry32(seed) {
+    return function () {
+      seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function seededRandInt(rng, a, b) { return Math.floor(rng() * (b - a + 1)) + a; }
+  function seededUniform(rng, a, b) { return rng() * (b - a) + a; }
+
+  function heart_xy(t) {
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y =
+      13 * Math.cos(t) -
+      5 * Math.cos(2 * t) -
+      2 * Math.cos(3 * t) -
+      Math.cos(4 * t);
+    return [x, -y];
+  }
+
+  function to_screen(x, y) {
+    return [x * SCALE + WIDTH / 2, y * SCALE + HEIGHT / 2 + Y_OFFSET];
+  }
+
+  function too_close(sx, sy, placed, minGap) {
+    for (let i = 0; i < placed.length; i++) {
+      const dx = sx - placed[i][0], dy = sy - placed[i][1];
+      if (Math.hypot(dx, dy) < minGap) return true;
+    }
+    return false;
+  }
+
+  // ----------------------- heart mask (offscreen canvas) -----------------
+  function buildHeartMask() {
+    const mcv = document.createElement("canvas");
+    mcv.width = WIDTH; mcv.height = HEIGHT;
+    const mctx = mcv.getContext("2d");
+    mctx.fillStyle = "#000";
+    mctx.fillRect(0, 0, WIDTH, HEIGHT);
+    mctx.fillStyle = "#fff";
+    mctx.beginPath();
+    const N = 2000;
+    for (let i = 0; i < N; i++) {
+      const t = (i / N) * 2 * Math.PI;
+      const [hx, hy] = heart_xy(t);
+      const [sx, sy] = to_screen(hx, hy);
+      if (i === 0) mctx.moveTo(sx, sy);
+      else mctx.lineTo(sx, sy);
+    }
+    mctx.closePath();
+    mctx.fill();
+    const data = mctx.getImageData(0, 0, WIDTH, HEIGHT).data;
+    return {
+      isInside(x, y) {
+        x = x | 0; y = y | 0;
+        if (x < 0 || x >= WIDTH || y < 0 || y >= HEIGHT) return false;
+        const idx = (y * WIDTH + x) * 4;
+        return data[idx] > 10 || data[idx + 1] > 10 || data[idx + 2] > 10;
+      },
+    };
+  }
+
+  // ----------------------------- WordParticle -----------------------------
+  class WordParticle {
+    constructor(sx, sy, delay) {
+      this.x = sx;
+      this.y = sy;
+      this.word = choice(WORDS);
+      this.color = choice(COLORS);
+      this.delay = delay;
+      this.flickerPhase = randUniform(0, Math.PI * 2);
+      this.flickerSpeed = randUniform(1.5, 3.5);
+      this.size = randInt(FONT_SIZE_MIN, FONT_SIZE_MAX);
+      this.font = `bold ${this.size}px "DejaVu Sans", sans-serif`;
+    }
+
+    alphaAt(frame) {
+      const progress = (frame - this.delay) / 20.0;
+      if (progress <= 0) return 0;
+      const base = Math.min(255, Math.floor(255 * Math.min(progress, 1.0)));
+      const flicker = 30 * Math.sin(frame * 0.05 * this.flickerSpeed + this.flickerPhase);
+      return Math.max(0, Math.min(255, Math.floor(base + flicker)));
+    }
+
+    draw(ctx, frame) {
+      const a = this.alphaAt(frame);
+      if (a <= 0) return;
+      ctx.save();
+      ctx.globalAlpha = a / 255;
+      ctx.font = this.font;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = `rgb(${this.color[0]},${this.color[1]},${this.color[2]})`;
+      ctx.fillText(this.word, this.x, this.y);
+      ctx.restore();
+    }
+  }
+
+  function buildParticles() {
+    const particles = [];
+    const placed = [];
+    const mask = buildHeartMask();
+
+    // outline particles
+    for (let i = 0; i < N_OUTLINE; i++) {
+      const t = (i / N_OUTLINE) * 2 * Math.PI;
+      const [hx, hy] = heart_xy(t);
+      const [sx, sy] = to_screen(hx, hy);
+      if (too_close(sx, sy, placed, MIN_GAP)) continue;
+      placed.push([sx, sy]);
+      const delay = (i / N_OUTLINE) * FADE_IN_FRAMES * 0.6;
+      particles.push(new WordParticle(sx, sy, delay));
+    }
+
+    // fill particles
+    let attempts = 0, filled = 0;
+    const maxAttempts = N_FILL * 60;
+    while (filled < N_FILL && attempts < maxAttempts) {
+      attempts++;
+      const sx = randUniform(0, WIDTH - 1);
+      const sy = randUniform(0, HEIGHT - 1);
+      if (!mask.isInside(sx, sy)) continue;
+      if (too_close(sx, sy, placed, MIN_GAP)) continue;
+      placed.push([sx, sy]);
+      const delay = FADE_IN_FRAMES * 0.3 + randUniform(0, FADE_IN_FRAMES * 0.9);
+      particles.push(new WordParticle(sx, sy, delay));
+      filled++;
+    }
+
+    return particles;
+  }
+
+  // ============================ FOREST ====================================
+  function buildTreeLine() {
+    const layers = [];
+    const rng = mulberry32(1234);
+
+    for (let layerI = 0; layerI < TREE_COLORS.length; layerI++) {
+      const color = TREE_COLORS[layerI];
+      const baseY = TREE_LINE_Y + layerI * 18;
+      let x = -40;
+      const polys = [];
+      while (x < WIDTH + 40) {
+        const trunkW = seededRandInt(rng, 50, 90);
+        const height = seededRandInt(rng, 70, 150) - layerI * 12;
+        const tiers = seededRandInt(rng, 2, 3);
+        const cx = x + trunkW / 2;
+        const tierH = height / tiers;
+        for (let t = 0; t < tiers; t++) {
+          const topY = baseY - height + t * tierH * 0.6;
+          const botY = topY + tierH;
+          const halfW = (trunkW / 2) * (1 - t / (tiers + 1));
+          polys.push([[cx, topY], [cx - halfW, botY], [cx + halfW, botY]]);
+        }
+        polys.push([
+          [cx - 4, baseY], [cx + 4, baseY],
+          [cx + 4, baseY + 20], [cx - 4, baseY + 20],
+        ]);
+        x += trunkW * seededUniform(rng, 0.5, 0.9);
+      }
+      layers.push([color, polys]);
+    }
+    return layers;
+  }
+
+  function drawTreeLine(ctx, treeLayers) {
+    for (const [color, polys] of treeLayers) {
+      ctx.fillStyle = color;
+      for (const poly of polys) {
+        ctx.beginPath();
+        ctx.moveTo(poly[0][0], poly[0][1]);
+        for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i][0], poly[i][1]);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  class Star {
+    constructor() {
+      this.x = randUniform(0, WIDTH);
+      this.y = randUniform(0, STAR_AREA_HEIGHT);
+      this.base = randUniform(60, 140);
+      this.amp = randUniform(20, 80);
+      this.phase = randUniform(0, Math.PI * 2);
+      this.speed = randUniform(0.5, 2.0);
+      this.radius = choice([1, 1, 1, 2]);
+    }
+    draw(ctx, frame) {
+      let alpha = this.base + this.amp * Math.sin(frame * 0.03 * this.speed + this.phase);
+      alpha = Math.max(0, Math.min(255, Math.floor(alpha)));
+      ctx.save();
+      ctx.globalAlpha = alpha / 255;
+      ctx.fillStyle = "#fff";
+      ctx.beginPath();
+      ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  class Firefly {
+    constructor() {
+      this.baseX = randUniform(0, WIDTH);
+      this.baseY = randUniform(TREE_LINE_Y - 160, HEIGHT - 20);
+      this.wanderR = randUniform(15, 45);
+      this.phaseX = randUniform(0, Math.PI * 2);
+      this.phaseY = randUniform(0, Math.PI * 2);
+      this.speed = randUniform(0.3, 0.8);
+      this.flickerPhase = randUniform(0, Math.PI * 2);
+      this.flickerSpeed = randUniform(1.0, 2.5);
+    }
+    pos(frame) {
+      const x = this.baseX + Math.sin(frame * 0.01 * this.speed + this.phaseX) * this.wanderR;
+      const y = this.baseY + Math.cos(frame * 0.013 * this.speed + this.phaseY) * (this.wanderR * 0.6);
+      return [x, y];
+    }
+    draw(ctx, frame) {
+      const [x, y] = this.pos(frame);
+      let glow = 90 + 100 * (0.5 + 0.5 * Math.sin(frame * 0.06 * this.flickerSpeed + this.flickerPhase));
+      glow = Math.max(0, Math.min(255, Math.floor(glow)));
+      const [r, g, b] = FIREFLY_COLOR;
+      ctx.save();
+      ctx.fillStyle = `rgba(${r},${g},${b},${(glow / 3) / 255})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgba(${r},${g},${b},${glow / 255})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  class Petal {
+    constructor() { this.reset(randUniform(-HEIGHT, 0)); }
+    reset(y) {
+      this.x = randUniform(0, WIDTH);
+      this.y = (y !== undefined && y !== null) ? y : randUniform(-40, -5);
+      this.speed = randUniform(0.6, 1.6);
+      this.swayAmp = randUniform(15, 45);
+      this.swaySpeed = randUniform(0.4, 1.2);
+      this.phase = randUniform(0, Math.PI * 2);
+      this.size = randInt(3, 6);
+      this.color = choice(PETAL_COLORS);
+      this.spin = randUniform(0, Math.PI * 2);
+      this.spinSpeed = randUniform(-0.05, 0.05);
+    }
+    update() {
+      this.y += this.speed;
+      this.spin += this.spinSpeed;
+      if (this.y > HEIGHT + 10) this.reset(randUniform(-40, -5));
+    }
+    draw(ctx, frame) {
+      const sway = Math.sin(frame * 0.02 * this.swaySpeed + this.phase) * this.swayAmp;
+      const x = this.x + sway;
+      ctx.save();
+      ctx.translate(x, this.y);
+      ctx.rotate(this.spin);
+      const [r, g, b] = this.color;
+      ctx.fillStyle = `rgba(${r},${g},${b},${200 / 255})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, this.size, this.size / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  // =========================== FIREWORKS ===================================
+  class Spark {
+    constructor(x, y, vx, vy, life, color, word) {
+      this.x = x; this.y = y; this.vx = vx; this.vy = vy;
+      this.life = life; this.lifeMax = life;
+      this.color = color; this.word = word || null;
+      this.radius = randUniform(1.5, 3.0);
+      if (this.word) this.fontSize = randInt(13, 18);
+    }
+    update() {
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vy += FIREWORK_GRAVITY;
+      this.vx *= 0.99;
+      this.life -= 1;
+    }
+    alive() { return this.life > 0; }
+    draw(ctx) {
+      const frac = Math.max(0.0, this.life / this.lifeMax);
+      const alpha = frac;
+      const [r, g, b] = this.color;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (this.word) {
+        ctx.font = `bold ${this.fontSize}px "DejaVu Sans", sans-serif`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillText(this.word, this.x, this.y);
+      } else {
+        const rad = Math.max(1, this.radius * (0.5 + frac));
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.beginPath();
+        ctx.arc(this.x, this.y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  function spawnFirework(sparks, x, y) {
+    const color = choice(COLORS);
+    const n = randInt(36, 56);
+    for (let i = 0; i < n; i++) {
+      const angle = randUniform(0, 2 * Math.PI);
+      const speed = randUniform(2.0, 6.0);
+      const vx = Math.cos(angle) * speed;
+      const vy = Math.sin(angle) * speed;
+      const life = randInt(45, 75);
+      const word = Math.random() < 0.10 ? choice(FIREWORK_WORDS) : null;
+      sparks.push(new Spark(x, y, vx, vy, life, color, word));
+    }
+  }
+
+  // A rising "rocket" that launches from the bottom, leaves a fading trail,
+  // then bursts into a firework once it reaches its target height.
+  class Rocket {
+    constructor(targetX, targetY) {
+      this.x = targetX + randUniform(-20, 20);
+      this.y = HEIGHT + 10;
+      this.targetY = targetY;
+      this.vx = randUniform(-0.3, 0.3);
+      this.vy = -randUniform(6.5, 8.5);
+      this.color = choice(COLORS);
+      this.trail = [];
+      this.exploded = false;
+    }
+    update() {
+      this.trail.push([this.x, this.y]);
+      if (this.trail.length > 14) this.trail.shift();
+      this.x += this.vx;
+      this.y += this.vy;
+      this.vy += 0.03; // slight deceleration as it rises
+      if (this.y <= this.targetY || this.vy >= -0.5) {
+        this.exploded = true;
+      }
+    }
+    draw(ctx) {
+      const [r, g, b] = this.color;
+      for (let i = 0; i < this.trail.length; i++) {
+        const [tx, ty] = this.trail[i];
+        const frac = (i + 1) / this.trail.length;
+        ctx.save();
+        ctx.globalAlpha = frac * 0.8;
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.beginPath();
+        ctx.arc(tx, ty, 1.6 * frac + 0.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  // ==========================================================================
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  let state = "intro"; // "intro" | "main"
+  let frame = 0;
+
+  // intro state
+  const titleFont = 'bold 34px "DejaVu Sans", sans-serif';
+  const subFont = '16px "DejaVu Sans", sans-serif';
+  const lineHeight = 34 + 6;
+  const totalHeight = lineHeight * INTRO_LINES.length;
+  const startY = HEIGHT / 2 - totalHeight / 2;
+
+  function drawIntro() {
+    ctx.fillStyle = BG_COLOR;
+    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+    const alpha = Math.min(255, Math.floor(255 * Math.min(frame / INTRO_FADE_FRAMES, 1.0)));
+    ctx.save();
+    ctx.globalAlpha = alpha / 255;
+    ctx.font = titleFont;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "rgb(255,170,190)";
+    INTRO_LINES.forEach((line, i) => {
+      ctx.fillText(line, WIDTH / 2, startY + i * lineHeight);
+    });
+    ctx.restore();
+
+    if (frame >= INTRO_HOLD_MIN_FRAMES) {
+      let subAlpha = 140 + 80 * Math.sin(frame * 0.05);
+      subAlpha = Math.max(0, Math.min(255, Math.floor(subAlpha)));
+      ctx.save();
+      ctx.globalAlpha = subAlpha / 255;
+      ctx.font = subFont;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgb(150,110,120)";
+      ctx.fillText(INTRO_SUBTEXT, WIDTH / 2, startY + totalHeight + 30);
+      ctx.restore();
+    }
+  }
+
+  function trySkipIntro() {
+    if (frame >= INTRO_HOLD_MIN_FRAMES) startMain();
+  }
+
+  // main scene state
+  let particles = [];
+  let treeLayers = [];
+  let stars = [];
+  let fireflies = [];
+  let petals = [];
+  let sparks = [];
+  let rockets = [];
+  let nextFireworkFrame = FIREWORKS_START_FRAME;
+  let mainFrame = 0;
+
+  function startMain() {
+    state = "main";
+    particles = buildParticles();
+    treeLayers = FOREST_ENABLED ? buildTreeLine() : [];
+    stars = FOREST_ENABLED ? Array.from({ length: STAR_COUNT }, () => new Star()) : [];
+    fireflies = FOREST_ENABLED ? Array.from({ length: FIREFLY_COUNT }, () => new Firefly()) : [];
+    petals = FOREST_ENABLED ? Array.from({ length: PETAL_COUNT }, () => new Petal()) : [];
+    sparks = [];
+    rockets = [];
+    nextFireworkFrame = FIREWORKS_START_FRAME;
+    mainFrame = 0;
+  }
+
+  function drawMain() {
+    ctx.fillStyle = BG_COLOR;
+    ctx.fillRect(0, 0, WIDTH, HEIGHT);
+
+    if (FOREST_ENABLED) {
+      for (const star of stars) star.draw(ctx, mainFrame);
+      drawTreeLine(ctx, treeLayers);
+      for (const firefly of fireflies) firefly.draw(ctx, mainFrame);
+    }
+
+    for (const p of particles) p.draw(ctx, mainFrame);
+
+    if (FOREST_ENABLED) {
+      for (const petal of petals) {
+        petal.update(mainFrame);
+        petal.draw(ctx, mainFrame);
+      }
+    }
+
+    if (FIREWORKS_ENABLED && mainFrame >= FIREWORKS_START_FRAME) {
+      if (mainFrame >= nextFireworkFrame) {
+        const fx = randUniform(120, WIDTH - 120);
+        const fy = randUniform(100, 320);
+        rockets.push(new Rocket(fx, fy));
+        nextFireworkFrame = mainFrame + randInt(FIREWORK_MIN_GAP_FRAMES, FIREWORK_MAX_GAP_FRAMES);
+      }
+
+      for (const r of rockets) {
+        r.update();
+        r.draw(ctx);
+        if (r.exploded) spawnFirework(sparks, r.x, r.y);
+      }
+      rockets = rockets.filter((r) => !r.exploded);
+
+      for (const s of sparks) { s.update(); s.draw(ctx); }
+      sparks = sparks.filter((s) => s.alive());
+    }
+
+    mainFrame++;
+  }
+
+  function loop() {
+    if (state === "intro") {
+      drawIntro();
+      frame++;
+    } else {
+      drawMain();
+    }
+    requestAnimationFrame(loop);
+  }
+
+  window.addEventListener("keydown", trySkipIntro);
+  canvas.addEventListener("click", trySkipIntro);
+  window.addEventListener("pointerdown", trySkipIntro);
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
